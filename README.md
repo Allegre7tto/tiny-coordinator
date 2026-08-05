@@ -61,6 +61,3 @@ docker compose up --build
 - Lease ID 和绝对过期时间在 leader 提案前确定，apply 不读取本地时钟。
 - 成员新增先作为 learner 追平，再提交 joint configuration 和 stable
   configuration；joint 阶段同时要求新旧配置多数派。
-
-完整设计见
-[`docs/superpowers/specs/2026-07-23-java-raft-learning-architecture-design.md`](docs/superpowers/specs/2026-07-23-java-raft-learning-architecture-design.md)。
