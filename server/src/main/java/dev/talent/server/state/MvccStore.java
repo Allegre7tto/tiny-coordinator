@@ -5,8 +5,17 @@ import java.util.Collections;
 import java.util.List;
 import java.util.NavigableMap;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
-/** MVCC storage; callers serialize mutations through CoordinatorStateMachine. */
+/**
+ * MVCC storage. Callers serialize mutations through CoordinatorStateMachine (single writer,
+ * the Raft mailbox thread). Reads may run concurrently with the writer without any external
+ * locking: {@link ConcurrentSkipListMap} and {@link CopyOnWriteArrayList} guarantee that a
+ * reader never observes a torn structure, and every read that walks a per-key version chain
+ * takes a point-in-time snapshot via {@code toArray()} before scanning it, so a concurrent
+ * {@link #compact} can never invalidate memory a reader is still looking at.
+ */
 public final class MvccStore {
     public record Put(KvRecord current, KvRecord previous) {}
     public record Delete(KvRecord tombstone, KvRecord previous) {}
@@ -16,9 +25,10 @@ public final class MvccStore {
         }
     }
 
-    private final NavigableMap<ByteKey, List<KvRecord>> histories = new TreeMap<>();
-    private long revision;
-    private long compactedRevision;
+    private final ConcurrentSkipListMap<ByteKey, CopyOnWriteArrayList<KvRecord>> histories =
+            new ConcurrentSkipListMap<>();
+    private volatile long revision;
+    private volatile long compactedRevision;
 
     public long revision() {
         return revision;
@@ -34,7 +44,8 @@ public final class MvccStore {
 
     public Put put(ByteKey key, byte[] value, long leaseId, long atRevision) {
         requireCurrentMutation(atRevision);
-        List<KvRecord> history = histories.computeIfAbsent(key, ignored -> new ArrayList<>());
+        CopyOnWriteArrayList<KvRecord> history =
+                histories.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>());
         KvRecord previous = latestLive(history);
         long createRevision = previous == null ? atRevision : previous.createRevision();
         long version = previous == null ? 1 : previous.version() + 1;
@@ -46,7 +57,7 @@ public final class MvccStore {
 
     public Delete delete(ByteKey key, long atRevision) {
         requireCurrentMutation(atRevision);
-        List<KvRecord> history = histories.get(key);
+        CopyOnWriteArrayList<KvRecord> history = histories.get(key);
         KvRecord previous = history == null ? null : latestLive(history);
         if (previous == null) {
             return null;
@@ -64,7 +75,7 @@ public final class MvccStore {
     }
 
     public KvRecord current(ByteKey key) {
-        List<KvRecord> history = histories.get(key);
+        CopyOnWriteArrayList<KvRecord> history = histories.get(key);
         return history == null ? null : latestLive(history);
     }
 
@@ -77,11 +88,11 @@ public final class MvccStore {
         if (target > revision) {
             throw new IllegalArgumentException("requested revision is in the future");
         }
-        NavigableMap<ByteKey, List<KvRecord>> selected = endExclusive == null
+        NavigableMap<ByteKey, CopyOnWriteArrayList<KvRecord>> selected = endExclusive == null
                 ? histories.subMap(start, true, start, true)
                 : histories.subMap(start, true, endExclusive, false);
         List<KvRecord> all = new ArrayList<>();
-        for (List<KvRecord> history : selected.values()) {
+        for (CopyOnWriteArrayList<KvRecord> history : selected.values()) {
             KvRecord value = at(history, target);
             if (value != null && !value.tombstone()) {
                 all.add(keysOnly ? value.withoutValue() : value);
@@ -96,7 +107,7 @@ public final class MvccStore {
     }
 
     public List<ByteKey> liveKeys(ByteKey start, ByteKey endExclusive) {
-        NavigableMap<ByteKey, List<KvRecord>> selected = endExclusive == null
+        NavigableMap<ByteKey, CopyOnWriteArrayList<KvRecord>> selected = endExclusive == null
                 ? histories.subMap(start, true, start, true)
                 : histories.subMap(start, true, endExclusive, false);
         return selected.entrySet().stream()
@@ -107,7 +118,10 @@ public final class MvccStore {
 
     /**
      * Removes obsolete versions while retaining the last version at or before
-     * the compact point as the anchor for all later reads.
+     * the compact point as the anchor for all later reads. Only ever invoked by the
+     * single Raft apply thread; concurrent readers are protected because {@link #at} and
+     * {@link #latestLive} always take a point-in-time snapshot of the affected version chain
+     * before scanning it, so this never invalidates memory a concurrent read still depends on.
      */
     public int compact(long throughRevision) {
         if (throughRevision <= compactedRevision || throughRevision > revision) {
@@ -116,7 +130,7 @@ public final class MvccStore {
         int removed = 0;
         var iterator = histories.entrySet().iterator();
         while (iterator.hasNext()) {
-            List<KvRecord> history = iterator.next().getValue();
+            CopyOnWriteArrayList<KvRecord> history = iterator.next().getValue();
             int anchor = -1;
             for (int i = 0; i < history.size(); i++) {
                 if (history.get(i).modificationRevision() <= throughRevision) {
@@ -146,7 +160,13 @@ public final class MvccStore {
         return Collections.unmodifiableNavigableMap(copy);
     }
 
-    public void restore(
+    /**
+     * Builds a fresh, independent store from restored snapshot data. Never mutates an
+     * existing instance in place: the caller is expected to atomically swap its reference
+     * to the previous store for the one returned here, so concurrent readers either see the
+     * fully-old or fully-new generation, never a partially-restored blend.
+     */
+    public static MvccStore restore(
             long restoredRevision,
             long restoredCompactedRevision,
             NavigableMap<ByteKey, List<KvRecord>> restoredHistories) {
@@ -155,15 +175,16 @@ public final class MvccStore {
                 || restoredCompactedRevision > restoredRevision) {
             throw new IllegalArgumentException("invalid restored MVCC revisions");
         }
-        histories.clear();
+        MvccStore fresh = new MvccStore();
         restoredHistories.forEach((key, history) -> {
             if (history.isEmpty()) {
                 throw new IllegalArgumentException("empty MVCC history");
             }
-            histories.put(key, new ArrayList<>(history));
+            fresh.histories.put(key, new CopyOnWriteArrayList<>(history));
         });
-        revision = restoredRevision;
-        compactedRevision = restoredCompactedRevision;
+        fresh.revision = restoredRevision;
+        fresh.compactedRevision = restoredCompactedRevision;
+        return fresh;
     }
 
     private void requireCurrentMutation(long atRevision) {
@@ -173,19 +194,20 @@ public final class MvccStore {
         }
     }
 
-    private static KvRecord latestLive(List<KvRecord> history) {
-        if (history.isEmpty()) {
+    private static KvRecord latestLive(CopyOnWriteArrayList<KvRecord> history) {
+        KvRecord[] snapshot = history.toArray(new KvRecord[0]);
+        if (snapshot.length == 0) {
             return null;
         }
-        KvRecord latest = history.getLast();
+        KvRecord latest = snapshot[snapshot.length - 1];
         return latest.tombstone() ? null : latest;
     }
 
-    private static KvRecord at(List<KvRecord> history, long revision) {
-        for (int i = history.size() - 1; i >= 0; i--) {
-            KvRecord candidate = history.get(i);
-            if (candidate.modificationRevision() <= revision) {
-                return candidate;
+    private static KvRecord at(CopyOnWriteArrayList<KvRecord> history, long revision) {
+        KvRecord[] snapshot = history.toArray(new KvRecord[0]);
+        for (int i = snapshot.length - 1; i >= 0; i--) {
+            if (snapshot[i].modificationRevision() <= revision) {
+                return snapshot[i];
             }
         }
         return null;

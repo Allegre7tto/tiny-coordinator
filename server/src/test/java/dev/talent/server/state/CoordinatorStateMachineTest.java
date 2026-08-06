@@ -105,7 +105,7 @@ class CoordinatorStateMachineTest {
         apply(original, 2, Command.newBuilder().setPut(put(KEY, "v2")).build());
 
         CoordinatorStateMachine restored = state();
-        restored.restore(original.snapshot());
+        restored.restore(original.snapshot().bytes());
 
         KvRecord value = restored.range(range(KEY)).values().getFirst();
         assertEquals(1, value.createRevision());

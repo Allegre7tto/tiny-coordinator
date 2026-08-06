@@ -132,12 +132,12 @@ public class CoordinatorNode {
         if (current == null || state == null) {
             return;
         }
-        long applied = state.appliedIndex();
-        if (applied - lastSnapshottedIndex.get() < 1_000) {
+        if (state.appliedIndex() - lastSnapshottedIndex.get() < 1_000) {
             return;
         }
-        current.snapshot(applied, state.appliedTerm(), state.snapshot());
-        lastSnapshottedIndex.set(applied);
+        CoordinatorStateMachine.Snapshot snapshot = state.snapshot();
+        current.snapshot(snapshot.index(), snapshot.term(), snapshot.bytes());
+        lastSnapshottedIndex.set(snapshot.index());
     }
 
     public CompletionStage<StateMachineResult> replicate(Command command) {

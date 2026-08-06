@@ -1,12 +1,16 @@
 package dev.talent.server.state;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * Lease bookkeeping. Callers serialize mutations through CoordinatorStateMachine (single
+ * writer, the Raft mailbox thread). All entries are immutable {@link Lease} records held in
+ * concurrent maps, so reads never need external locking: a mutation always replaces a whole
+ * record rather than mutating one in place.
+ */
 public final class LeaseRegistry {
     public record Lease(long id, long ttlSeconds, long deadlineEpochMillis, Set<ByteKey> keys) {
         public Lease {
@@ -14,27 +18,15 @@ public final class LeaseRegistry {
         }
     }
 
-    private static final class MutableLease {
-        private final long id;
-        private final long ttlSeconds;
-        private long deadlineEpochMillis;
-        private final Set<ByteKey> keys = new LinkedHashSet<>();
-
-        private MutableLease(long id, long ttlSeconds, long deadlineEpochMillis) {
-            this.id = id;
-            this.ttlSeconds = ttlSeconds;
-            this.deadlineEpochMillis = deadlineEpochMillis;
-        }
-    }
-
-    private final Map<Long, MutableLease> leases = new HashMap<>();
-    private final Map<ByteKey, Long> keyToLease = new HashMap<>();
+    private final ConcurrentHashMap<Long, Lease> leases = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ByteKey, Long> keyToLease = new ConcurrentHashMap<>();
 
     public void grant(long id, long ttlSeconds, long deadlineEpochMillis) {
         if (id <= 0 || ttlSeconds <= 0 || deadlineEpochMillis <= 0) {
             throw new IllegalArgumentException("invalid lease");
         }
-        if (leases.putIfAbsent(id, new MutableLease(id, ttlSeconds, deadlineEpochMillis)) != null) {
+        if (leases.putIfAbsent(id, new Lease(id, ttlSeconds, deadlineEpochMillis, Set.of()))
+                != null) {
             throw new IllegalArgumentException("lease already exists: " + id);
         }
     }
@@ -48,11 +40,15 @@ public final class LeaseRegistry {
     }
 
     public void keepAlive(long id, long deadlineEpochMillis) {
-        MutableLease lease = require(id);
-        if (deadlineEpochMillis <= lease.deadlineEpochMillis) {
-            throw new IllegalArgumentException("lease deadline must move forward");
-        }
-        lease.deadlineEpochMillis = deadlineEpochMillis;
+        leases.compute(id, (key, old) -> {
+            if (old == null) {
+                throw new IllegalArgumentException("unknown lease " + id);
+            }
+            if (deadlineEpochMillis <= old.deadlineEpochMillis()) {
+                throw new IllegalArgumentException("lease deadline must move forward");
+            }
+            return new Lease(old.id(), old.ttlSeconds(), deadlineEpochMillis, old.keys());
+        });
     }
 
     public void attach(ByteKey key, long leaseId) {
@@ -60,74 +56,76 @@ public final class LeaseRegistry {
         if (leaseId == 0) {
             return;
         }
-        MutableLease lease = require(leaseId);
-        lease.keys.add(key);
+        leases.compute(leaseId, (id, old) -> {
+            if (old == null) {
+                throw new IllegalArgumentException("unknown lease " + id);
+            }
+            Set<ByteKey> keys = new LinkedHashSet<>(old.keys());
+            keys.add(key);
+            return new Lease(old.id(), old.ttlSeconds(), old.deadlineEpochMillis(), keys);
+        });
         keyToLease.put(key, leaseId);
     }
 
     public void detach(ByteKey key) {
         Long oldLease = keyToLease.remove(key);
         if (oldLease != null) {
-            MutableLease lease = leases.get(oldLease);
-            if (lease != null) {
-                lease.keys.remove(key);
-            }
+            leases.computeIfPresent(oldLease, (id, old) -> {
+                Set<ByteKey> keys = new LinkedHashSet<>(old.keys());
+                keys.remove(key);
+                return new Lease(old.id(), old.ttlSeconds(), old.deadlineEpochMillis(), keys);
+            });
         }
     }
 
     public List<ByteKey> revoke(long id) {
-        MutableLease lease = leases.remove(id);
+        Lease lease = leases.remove(id);
         if (lease == null) {
             throw new IllegalArgumentException("unknown lease " + id);
         }
-        lease.keys.forEach(keyToLease::remove);
-        return List.copyOf(lease.keys);
+        lease.keys().forEach(keyToLease::remove);
+        return List.copyOf(lease.keys());
     }
 
     public List<Long> expiredAt(long epochMillis) {
         return leases.values().stream()
-                .filter(lease -> lease.deadlineEpochMillis <= epochMillis)
-                .map(lease -> lease.id)
+                .filter(lease -> lease.deadlineEpochMillis() <= epochMillis)
+                .map(Lease::id)
                 .sorted()
                 .toList();
     }
 
     public Lease get(long id) {
-        MutableLease lease = require(id);
-        return new Lease(lease.id, lease.ttlSeconds, lease.deadlineEpochMillis, lease.keys);
-    }
-
-    public List<Lease> snapshot() {
-        return leases.values().stream()
-                .map(lease -> new Lease(
-                        lease.id, lease.ttlSeconds, lease.deadlineEpochMillis, lease.keys))
-                .sorted(java.util.Comparator.comparingLong(Lease::id))
-                .toList();
-    }
-
-    public void restore(List<Lease> restored) {
-        leases.clear();
-        keyToLease.clear();
-        for (Lease lease : restored) {
-            MutableLease mutable =
-                    new MutableLease(lease.id(), lease.ttlSeconds(), lease.deadlineEpochMillis());
-            mutable.keys.addAll(lease.keys());
-            if (leases.put(lease.id(), mutable) != null) {
-                throw new IllegalArgumentException("duplicate lease " + lease.id());
-            }
-            for (ByteKey key : lease.keys()) {
-                if (keyToLease.put(key, lease.id()) != null) {
-                    throw new IllegalArgumentException("key attached to multiple leases");
-                }
-            }
-        }
-    }
-
-    private MutableLease require(long id) {
-        MutableLease lease = leases.get(id);
+        Lease lease = leases.get(id);
         if (lease == null) {
             throw new IllegalArgumentException("unknown lease " + id);
         }
         return lease;
+    }
+
+    public List<Lease> snapshot() {
+        return leases.values().stream()
+                .sorted(java.util.Comparator.comparingLong(Lease::id))
+                .toList();
+    }
+
+    /**
+     * Builds a fresh, independent registry from restored snapshot data. Never mutates an
+     * existing instance in place: the caller is expected to atomically swap its reference to
+     * the previous registry for the one returned here.
+     */
+    public static LeaseRegistry restore(List<Lease> restored) {
+        LeaseRegistry fresh = new LeaseRegistry();
+        for (Lease lease : restored) {
+            if (fresh.leases.put(lease.id(), lease) != null) {
+                throw new IllegalArgumentException("duplicate lease " + lease.id());
+            }
+            for (ByteKey key : lease.keys()) {
+                if (fresh.keyToLease.put(key, lease.id()) != null) {
+                    throw new IllegalArgumentException("key attached to multiple leases");
+                }
+            }
+        }
+        return fresh;
     }
 }
