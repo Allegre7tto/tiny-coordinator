@@ -38,6 +38,13 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
 
     private record AppliedPosition(long index, long term) {}
 
+    /**
+     * A byte-encoded state snapshot paired with the exact {@code (index, term)} it was taken
+     * at, so callers can never accidentally tag the bytes with a position read moments apart
+     * from the encode itself (see {@link #snapshot()}).
+     */
+    public record Snapshot(long index, long term, byte[] bytes) {}
+
     private final ReentrantLock snapshotBoundary = new ReentrantLock();
     private final WatchHub watches;
     private final ConcurrentHashMap<Long, StateMachineResult> results = new ConcurrentHashMap<>();
@@ -132,10 +139,17 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         return leases.get(id);
     }
 
-    public byte[] snapshot() {
+    /**
+     * Encodes the current state and its exact applied position as one atomic unit: both are
+     * read under {@link #snapshotBoundary}, so the returned {@code index}/{@code term} always
+     * match what is actually encoded in {@code bytes}, even with concurrent {@link #apply}.
+     */
+    public Snapshot snapshot() {
         snapshotBoundary.lock();
         try {
-            return CoordinatorSnapshotCodec.encode(applied.index(), applied.term(), mvcc, leases);
+            long index = applied.index();
+            long term = applied.term();
+            return new Snapshot(index, term, CoordinatorSnapshotCodec.encode(index, term, mvcc, leases));
         } finally {
             snapshotBoundary.unlock();
         }

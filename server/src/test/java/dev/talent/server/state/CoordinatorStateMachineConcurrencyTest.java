@@ -144,11 +144,11 @@ class CoordinatorStateMachineConcurrencyTest {
     void restoreNeverExposesAPartiallySwappedState() throws InterruptedException {
         CoordinatorStateMachine seedA = state();
         apply(seedA, 1, Command.newBuilder().setPut(put(KEY, "A")).build());
-        byte[] snapshotA = seedA.snapshot();
+        byte[] snapshotA = seedA.snapshot().bytes();
 
         CoordinatorStateMachine seedB = state();
         apply(seedB, 1, Command.newBuilder().setPut(put(KEY, "B")).build());
-        byte[] snapshotB = seedB.snapshot();
+        byte[] snapshotB = seedB.snapshot().bytes();
 
         CoordinatorStateMachine target = state();
         target.restore(snapshotA); // seed once before racing threads start: the empty initial
@@ -220,10 +220,10 @@ class CoordinatorStateMachineConcurrencyTest {
         for (int s = 0; s < 2; s++) {
             snapshotters.submit(() -> {
                 while (!done.get()) {
-                    byte[] bytes = state.snapshot();
+                    CoordinatorStateMachine.Snapshot snapshot = state.snapshot();
                     CoordinatorStateMachine restored = state();
                     try {
-                        restored.restore(bytes);
+                        restored.restore(snapshot.bytes());
                     } catch (Throwable problem) {
                         failed.set(true);
                         failure.set(problem);
@@ -231,6 +231,15 @@ class CoordinatorStateMachineConcurrencyTest {
                     }
                     long appliedIndex = restored.appliedIndex();
                     if (appliedIndex == 0) {
+                        continue;
+                    }
+                    if (snapshot.index() != appliedIndex || snapshot.term() != restored.appliedTerm()) {
+                        failed.set(true);
+                        failure.set(new AssertionError(
+                                "Snapshot record position (" + snapshot.index() + ", "
+                                        + snapshot.term() + ") does not match what was actually"
+                                        + " restored (" + appliedIndex + ", " + restored.appliedTerm()
+                                        + ")"));
                         continue;
                     }
                     if (restored.revision() != appliedIndex) {
