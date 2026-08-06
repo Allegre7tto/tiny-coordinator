@@ -14,23 +14,38 @@ import dev.talent.runtime.ReplicatedStateMachine;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
+import java.util.Deque;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
+/**
+ * Business state machine applied by the single Raft mailbox thread.
+ *
+ * <p>Reads (range/lease/result/appliedIndex/...) never take a lock: {@link #mvcc} and
+ * {@link #leases} are built from concurrency-safe containers, and {@link #applied} is a single
+ * immutable reference swapped atomically after each apply. The only lock retained,
+ * {@link #snapshotBoundary}, exists solely to let {@link #snapshot()} (and {@link #restore})
+ * observe mvcc/leases/applied aligned to exactly one apply boundary — apply/advance/restore
+ * never contend with each other since they only ever run on the single Raft mailbox thread, so
+ * acquiring this lock on the write path is effectively free.
+ */
 public final class CoordinatorStateMachine implements ReplicatedStateMachine {
     private static final int MAX_RESULTS = 10_000;
 
-    private final Object lock = new Object();
-    private final MvccStore mvcc = new MvccStore();
-    private final LeaseRegistry leases = new LeaseRegistry();
+    private record AppliedPosition(long index, long term) {}
+
+    private final ReentrantLock snapshotBoundary = new ReentrantLock();
     private final WatchHub watches;
-    private final LinkedHashMap<Long, StateMachineResult> results =
-            new LinkedHashMap<>(128, 0.75f, true);
-    private long appliedIndex;
-    private long appliedTerm;
+    private final ConcurrentHashMap<Long, StateMachineResult> results = new ConcurrentHashMap<>();
+    private final Deque<Long> resultOrder = new ArrayDeque<>();
+
+    private volatile MvccStore mvcc = new MvccStore();
+    private volatile LeaseRegistry leases = new LeaseRegistry();
+    private volatile AppliedPosition applied = new AppliedPosition(0, 0);
 
     public CoordinatorStateMachine(WatchHub watches) {
         this.watches = watches;
@@ -46,13 +61,14 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         }
 
         List<WatchHub.Event> events = new ArrayList<>();
-        synchronized (lock) {
-            if (index <= appliedIndex) {
+        snapshotBoundary.lock();
+        try {
+            if (index <= applied.index()) {
                 return;
             }
-            if (index != appliedIndex + 1) {
+            if (index != applied.index() + 1) {
                 throw new IllegalStateException(
-                        "non-contiguous apply: expected " + (appliedIndex + 1) + ", got " + index);
+                        "non-contiguous apply: expected " + (applied.index() + 1) + ", got " + index);
             }
             StateMachineResult result;
             try {
@@ -61,107 +77,103 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
                 result = new StateMachineResult.Failure(invalid.getMessage(), mvcc.revision());
                 events.clear();
             }
-            appliedIndex = index;
-            appliedTerm = term;
+            applied = new AppliedPosition(index, term);
             if (command.getRequestId() != 0) {
                 results.put(command.getRequestId(), result);
-                while (results.size() > MAX_RESULTS) {
-                    results.remove(results.firstEntry().getKey());
+                resultOrder.addLast(command.getRequestId());
+                while (resultOrder.size() > MAX_RESULTS) {
+                    results.remove(resultOrder.pollFirst());
                 }
             }
+        } finally {
+            snapshotBoundary.unlock();
         }
         watches.publish(events);
     }
 
     @Override
     public void advance(long index, long term) {
-        synchronized (lock) {
-            if (index <= appliedIndex) {
+        snapshotBoundary.lock();
+        try {
+            if (index <= applied.index()) {
                 return;
             }
-            if (index != appliedIndex + 1) {
+            if (index != applied.index() + 1) {
                 throw new IllegalStateException(
                         "non-contiguous apply advance: expected "
-                                + (appliedIndex + 1)
+                                + (applied.index() + 1)
                                 + ", got "
                                 + index);
             }
-            appliedIndex = index;
-            appliedTerm = term;
+            applied = new AppliedPosition(index, term);
+        } finally {
+            snapshotBoundary.unlock();
         }
     }
 
     public MvccStore.Range range(RangeRequest request) {
-        synchronized (lock) {
-            return mvcc.range(
-                    key(request.getKey()),
-                    optionalKey(request.getRangeend()),
-                    request.getRevision(),
-                    request.getLimit(),
-                    request.getKeysonly());
-        }
+        return mvcc.range(
+                key(request.getKey()),
+                optionalKey(request.getRangeend()),
+                request.getRevision(),
+                request.getLimit(),
+                request.getKeysonly());
     }
 
     public StateMachineResult result(long requestId) {
-        synchronized (lock) {
-            return results.get(requestId);
-        }
+        return results.get(requestId);
     }
 
     public List<Long> expiredLeaseIds(long epochMillis) {
-        synchronized (lock) {
-            return leases.expiredAt(epochMillis);
-        }
+        return leases.expiredAt(epochMillis);
     }
 
     public LeaseRegistry.Lease lease(long id) {
-        synchronized (lock) {
-            return leases.get(id);
-        }
+        return leases.get(id);
     }
 
     public byte[] snapshot() {
-        synchronized (lock) {
-            return CoordinatorSnapshotCodec.encode(appliedIndex, appliedTerm, mvcc, leases);
+        snapshotBoundary.lock();
+        try {
+            return CoordinatorSnapshotCodec.encode(applied.index(), applied.term(), mvcc, leases);
+        } finally {
+            snapshotBoundary.unlock();
         }
     }
 
     @Override
     public void restore(byte[] snapshot) {
         CoordinatorSnapshotCodec.Decoded decoded = CoordinatorSnapshotCodec.decode(snapshot);
-        synchronized (lock) {
-            mvcc.restore(
-                    decoded.revision(), decoded.compactedRevision(), decoded.histories());
-            leases.restore(decoded.leases());
-            appliedIndex = decoded.appliedIndex();
-            appliedTerm = decoded.appliedTerm();
+        MvccStore freshMvcc = MvccStore.restore(
+                decoded.revision(), decoded.compactedRevision(), decoded.histories());
+        LeaseRegistry freshLeases = LeaseRegistry.restore(decoded.leases());
+        snapshotBoundary.lock();
+        try {
+            mvcc = freshMvcc;
+            leases = freshLeases;
+            applied = new AppliedPosition(decoded.appliedIndex(), decoded.appliedTerm());
             results.clear();
+            resultOrder.clear();
+        } finally {
+            snapshotBoundary.unlock();
         }
         watches.reset(decoded.compactedRevision());
     }
 
     public long appliedIndex() {
-        synchronized (lock) {
-            return appliedIndex;
-        }
+        return applied.index();
     }
 
     public long appliedTerm() {
-        synchronized (lock) {
-            return appliedTerm;
-        }
+        return applied.term();
     }
 
     public long revision() {
-        synchronized (lock) {
-            return mvcc.revision();
-        }
+        return mvcc.revision();
     }
 
     public long compactedRevision() {
-        synchronized (lock) {
-            return mvcc.compactedRevision();
-        }
+        return mvcc.compactedRevision();
     }
 
     public WatchHub watches() {
