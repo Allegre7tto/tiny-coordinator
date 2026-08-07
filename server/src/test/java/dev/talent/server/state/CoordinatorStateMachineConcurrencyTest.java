@@ -9,6 +9,8 @@ import dev.talent.proto.coordinator.Command;
 import dev.talent.proto.coordinator.CompactRequest;
 import dev.talent.proto.coordinator.PutRequest;
 import dev.talent.proto.coordinator.RangeRequest;
+import dev.talent.proto.coordinator.RequestOp;
+import dev.talent.proto.coordinator.TxnRequest;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -137,6 +139,76 @@ class CoordinatorStateMachineConcurrencyTest {
 
         if (failed.get()) {
             fail("concurrent range read raced unsafely with compaction", failure.get());
+        }
+    }
+
+    @Test
+    void concurrentRangeNeverObservesAHalfCommittedTransaction() throws InterruptedException {
+        CoordinatorStateMachine state = state();
+        ByteString keyA = bytes("a");
+        ByteString keyB = bytes("b");
+        ByteString keyEnd = bytes("c");
+        apply(state, 1, Command.newBuilder().setPut(put(keyA, "old")).build());
+        apply(state, 2, Command.newBuilder().setPut(put(keyB, "old")).build());
+
+        int rounds = 20_000;
+        AtomicBoolean failed = new AtomicBoolean(false);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicBoolean done = new AtomicBoolean(false);
+
+        Thread writer = new Thread(() -> {
+            long index = 2;
+            for (int i = 0; i < rounds; i++) {
+                String value = "v" + i;
+                TxnRequest txn = TxnRequest.newBuilder()
+                        .addSuccess(RequestOp.newBuilder().setPut(put(keyA, value)))
+                        .addSuccess(RequestOp.newBuilder().setPut(put(keyB, value)))
+                        .build();
+                apply(state, ++index, Command.newBuilder().setTxn(txn).build());
+            }
+            done.set(true);
+        });
+
+        ExecutorService readers = Executors.newFixedThreadPool(4);
+        for (int r = 0; r < 4; r++) {
+            readers.submit(() -> {
+                while (!done.get()) {
+                    try {
+                        // A single Range spanning both keys resolves "latest" exactly once (one
+                        // volatile read of the store's revision) and then scans both keys against
+                        // that same target. If a multi-key transaction published its revision
+                        // before finishing every write, this can observe one key already updated
+                        // while the other is still stale -- a half-committed transaction.
+                        MvccStore.Range range = state.range(spanning(keyA, keyEnd));
+                        if (range.count() != 2) {
+                            failed.set(true);
+                            failure.set(new AssertionError(
+                                    "expected both keys to be live, got " + range.count()));
+                            continue;
+                        }
+                        String valueA = new String(range.values().get(0).value());
+                        String valueB = new String(range.values().get(1).value());
+                        if (!valueA.equals(valueB)) {
+                            failed.set(true);
+                            failure.set(new AssertionError(
+                                    "observed half-committed transaction: a=" + valueA
+                                            + " b=" + valueB));
+                        }
+                    } catch (Throwable problem) {
+                        failed.set(true);
+                        failure.set(problem);
+                    }
+                }
+            });
+        }
+
+        writer.start();
+        writer.join(30_000);
+        readers.shutdown();
+        assertTrue(readers.awaitTermination(10, TimeUnit.SECONDS));
+
+        if (failed.get()) {
+            fail("concurrent range read observed a half-committed transaction", failure.get());
         }
     }
 
@@ -301,5 +373,9 @@ class CoordinatorStateMachineConcurrencyTest {
 
     private static ByteString bytes(String value) {
         return ByteString.copyFromUtf8(value);
+    }
+
+    private static RangeRequest spanning(ByteString start, ByteString endExclusive) {
+        return RangeRequest.newBuilder().setKey(start).setRangeend(endExclusive).build();
     }
 }

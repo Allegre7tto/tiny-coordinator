@@ -227,10 +227,11 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         if (!leases.exists(request.getLease())) {
             throw new IllegalArgumentException("unknown lease " + request.getLease());
         }
-        long revision = mvcc.beginMutation();
+        long revision = mvcc.peekWriteRevision();
         MvccStore.Put put =
                 mvcc.put(key, request.getValue().toByteArray(), request.getLease(), revision);
         leases.attach(key, request.getLease());
+        mvcc.commitRevision(revision);
         events.add(new WatchHub.Event(WatchHub.Type.PUT, put.current(), put.previous()));
         return new StateMachineResult.Put(put.current(), put.previous(), revision);
     }
@@ -242,7 +243,7 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         if (keys.isEmpty()) {
             return new StateMachineResult.Delete(List.of(), mvcc.revision());
         }
-        long revision = mvcc.beginMutation();
+        long revision = mvcc.peekWriteRevision();
         List<KvRecord> previous = new ArrayList<>(keys.size());
         for (ByteKey key : keys) {
             MvccStore.Delete deleted = mvcc.delete(key, revision);
@@ -251,6 +252,7 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
             events.add(new WatchHub.Event(
                     WatchHub.Type.DELETE, deleted.tombstone(), deleted.previous()));
         }
+        mvcc.commitRevision(revision);
         return new StateMachineResult.Delete(previous, revision);
     }
 
@@ -260,7 +262,7 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         validateOperations(branch);
 
         boolean mutates = branch.stream().anyMatch(this::willMutate);
-        long revision = mutates ? mvcc.beginMutation() : mvcc.revision();
+        long revision = mutates ? mvcc.peekWriteRevision() : mvcc.revision();
         List<StateMachineResult> operationResults = new ArrayList<>();
         for (RequestOp operation : branch) {
             switch (operation.getRequestCase()) {
@@ -290,12 +292,15 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
                     operationResults.add(new StateMachineResult.Delete(previous, revision));
                 }
                 case RANGE -> {
-                    MvccStore.Range range = rangeUnlocked(operation.getRange());
+                    MvccStore.Range range = rangeUnlocked(operation.getRange(), revision);
                     operationResults.add(new StateMachineResult.Range(range, revision));
                 }
                 case REQUEST_NOT_SET ->
                         throw new IllegalArgumentException("transaction operation is empty");
             }
+        }
+        if (mutates) {
+            mvcc.commitRevision(revision);
         }
         return new StateMachineResult.Txn(succeeded, operationResults, revision);
     }
@@ -329,12 +334,13 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         if (live.isEmpty()) {
             return;
         }
-        long revision = mvcc.beginMutation();
+        long revision = mvcc.peekWriteRevision();
         for (ByteKey key : live) {
             MvccStore.Delete deleted = mvcc.delete(key, revision);
             events.add(new WatchHub.Event(
                     WatchHub.Type.DELETE, deleted.tombstone(), deleted.previous()));
         }
+        mvcc.commitRevision(revision);
     }
 
     private boolean compare(Compare compare) {
@@ -393,13 +399,14 @@ public final class CoordinatorStateMachine implements ReplicatedStateMachine {
         };
     }
 
-    private MvccStore.Range rangeUnlocked(RangeRequest request) {
+    private MvccStore.Range rangeUnlocked(RangeRequest request, long visibleThrough) {
         return mvcc.range(
                 key(request.getKey()),
                 optionalKey(request.getRangeend()),
                 request.getRevision(),
                 request.getLimit(),
-                request.getKeysonly());
+                request.getKeysonly(),
+                visibleThrough);
     }
 
     private static ByteKey key(ByteString bytes) {
