@@ -157,15 +157,42 @@ public final class RaftRuntime implements AutoCloseable {
         try {
             Envelope envelope;
             while (running.get() && (envelope = mailbox.poll()) != null) {
-                List<RaftEffect> effects = core.handle(envelope.event());
-                publishedStatus = core.status();
-                processEffects(effects, envelope.sender(), envelope.inboundReply());
+                processEvent(envelope.event(), envelope.sender(), envelope.inboundReply());
             }
         } catch (Throwable problem) {
             fail(problem);
         } finally {
             draining.set(false);
             scheduleDrain();
+        }
+    }
+
+    /**
+     * The single entry point that feeds an event through {@link RaftCore#handle}, publishes
+     * the resulting status, and processes the resulting effects. Called from the mailbox drain
+     * loop for every externally queued envelope, and also called directly (recursively, same
+     * thread, no re-enqueue) from {@link #processEffects} once a {@link RaftEffect.RestoreSnapshot}
+     * finishes restoring the state machine.
+     *
+     * <p>That second call site is why this method exists: {@code RestoreSnapshot} and the
+     * follow-up {@link RaftEvent.SnapshotInstalled} it produces are two halves of one logical
+     * step, not two independent events. Re-entering {@code core.handle} here instead of
+     * enqueueing keeps that step atomic from the mailbox's point of view (no other queued event
+     * can be handled in between, so {@link RaftCore} and the state machine are always realigned
+     * before the next external event is processed) and preserves the original {@code sender}/
+     * {@code inboundReply} for the RPC that triggered the snapshot install, so its response is
+     * never silently dropped.
+     */
+    private void processEvent(
+            RaftEvent event, long sender, CompletableFuture<RaftEffect.Rpc> inboundReply)
+            throws IOException {
+        try {
+            List<RaftEffect> effects = core.handle(event);
+            publishedStatus = core.status();
+            processEffects(effects, sender, inboundReply);
+        } catch (IOException | RuntimeException | Error problem) {
+            completeInboundExceptionally(inboundReply, problem);
+            throw problem;
         }
     }
 
@@ -189,11 +216,18 @@ public final class RaftRuntime implements AutoCloseable {
                     } catch (RuntimeException | IOException problem) {
                         success = false;
                     }
-                    enqueue(new Envelope(new RaftEvent.SnapshotInstalled(
-                            restore.leaderId(),
-                            restore.term(),
-                            restore.snapshot(),
-                            success), 0, null));
+                    // Continue processing synchronously instead of enqueueing: this preserves
+                    // inboundSender/inboundReply (the pending InstallSnapshot RPC reply) and
+                    // guarantees no other mailbox entry can be handled between the restore and
+                    // RaftCore observing it.
+                    processEvent(
+                            new RaftEvent.SnapshotInstalled(
+                                    restore.leaderId(),
+                                    restore.term(),
+                                    restore.snapshot(),
+                                    success),
+                            inboundSender,
+                            inboundReply);
                 }
                 case RaftEffect.Send send -> {
                     if (inboundReply != null
@@ -271,10 +305,7 @@ public final class RaftRuntime implements AutoCloseable {
     private void fail(Throwable problem) {
         failure = problem;
         running.set(false);
-        UncheckedIOException storageFailure = problem instanceof IOException io
-                ? new UncheckedIOException(io)
-                : null;
-        Throwable exposed = storageFailure == null ? problem : storageFailure;
+        Throwable exposed = exposedFailure(problem);
         pending.forEach((ignored, future) -> future.completeExceptionally(exposed));
         pending.clear();
         Envelope envelope;
@@ -283,6 +314,17 @@ public final class RaftRuntime implements AutoCloseable {
                 envelope.inboundReply().completeExceptionally(exposed);
             }
         }
+    }
+
+    private static void completeInboundExceptionally(
+            CompletableFuture<RaftEffect.Rpc> inboundReply, Throwable problem) {
+        if (inboundReply != null) {
+            inboundReply.completeExceptionally(exposedFailure(problem));
+        }
+    }
+
+    private static Throwable exposedFailure(Throwable problem) {
+        return problem instanceof IOException io ? new UncheckedIOException(io) : problem;
     }
 
     @Override
