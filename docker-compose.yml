@@ -9,7 +9,6 @@ services:
       RAFT_MEMBERS: 1=coordinator-1:9000,2=coordinator-2:9000,3=coordinator-3:9000
       ENGINE_GRPC_PORT: "9000"
       ENGINE_MGMT_PORT: "9001"
-      ENGINE_JSON_LOG: "true"
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -28,7 +27,6 @@ services:
       RAFT_MEMBERS: 1=coordinator-1:9000,2=coordinator-2:9000,3=coordinator-3:9000
       ENGINE_GRPC_PORT: "9000"
       ENGINE_MGMT_PORT: "9001"
-      ENGINE_JSON_LOG: "true"
     ports:
       - "9002:9000"
       - "9003:9001"
@@ -47,7 +45,6 @@ services:
       RAFT_MEMBERS: 1=coordinator-1:9000,2=coordinator-2:9000,3=coordinator-3:9000
       ENGINE_GRPC_PORT: "9000"
       ENGINE_MGMT_PORT: "9001"
-      ENGINE_JSON_LOG: "true"
     ports:
       - "9004:9000"
       - "9005:9001"

@@ -1,0 +1,30 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "tiny-coordinator"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+bincode.workspace = true
+humantime.workspace = true
+im.workspace = true
+prost.workspace = true
+proto = { path = "../proto" }
+raft = { path = "../raft" }
+rand.workspace = true
+runtime = { path = "../runtime" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -3,15 +3,13 @@
 all: build
 
 build:
-	@echo "==> Building coordinator..."
-	mvn -pl server -am package -DskipTests -q
+	cargo build --locked --release -p server
 
 test:
-	@echo "==> Running tests..."
-	mvn test -q
+	cargo test --locked --workspace
 
 clean:
-	mvn clean -q
+	cargo clean
 
 help:
 	@echo "Targets:"

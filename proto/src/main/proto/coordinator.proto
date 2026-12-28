@@ -2,10 +2,6 @@ syntax = "proto3";
 
 package dev.talent.coordinator.v1;
 
-option java_multiple_files = true;
-option java_package = "dev.talent.proto.coordinator";
-option java_outer_classname = "CoordinatorProtocol";
-
 // ─── Common ──────────────────────────────────────────────────────────────────
 message KeyValue {
   bytes key       = 1;
@@ -225,6 +221,17 @@ message LeaseKeepAliveCommand {
 
 message LeaseExpireCommand {
   repeated int64 ids = 1;
+  repeated int64 deadlines_epoch_millis = 2;
+  repeated uint64 grant_indexes = 3;
+}
+
+message MemberAddCommand {
+  int64 id = 1;
+  string endpoint = 2;
+}
+
+message MemberRemoveCommand {
+  int64 id = 1;
 }
 
 message Command {
@@ -238,6 +245,8 @@ message Command {
     LeaseRevokeRequest lease_revoke = 15;
     LeaseKeepAliveCommand lease_keep_alive = 16;
     LeaseExpireCommand lease_expire = 17;
+    MemberAddCommand member_add = 18;
+    MemberRemoveCommand member_remove = 19;
   }
 }
 
